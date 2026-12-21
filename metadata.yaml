@@ -1,0 +1,9 @@
+name: astrbot_plugin_social_media
+display_name: 群聊媒体解析
+desc: 自动解析群聊中的小红书、B站、抖音和 X 公开分享，X 帖子合并转发，支持引用艾特重试
+version: 0.8.6
+author: jmrobot
+support_platforms:
+  - aiocqhttp
+
+repo: https://github.com/drantKT/astrbot_plugin_social_media

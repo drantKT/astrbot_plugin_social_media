@@ -1,0 +1,37 @@
+{
+  "x_public_fallback": {
+      "description": "X 公开嵌入无法读取时，用 FxTwitter、VxTwitter 查询公开帖子编号与链接中的作者名，不传分享参数、群聊内容或登录凭据",
+    "type": "bool",
+    "default": true
+  },
+  "ffmpeg_dir": {
+    "description": "FFmpeg / FFprobe 所在目录（相对于 AstrBot 工作目录或绝对路径）",
+    "type": "string",
+    "default": "tools/ffmpeg/bin"
+  },
+  "video_limit_mib": {
+    "description": "群视频体积上限（MiB）",
+    "type": "int",
+    "default": 20
+  },
+  "large_download_seconds": {
+    "description": "大视频或大音频单次下载超时（秒）",
+    "type": "int",
+    "default": 150
+  },
+  "large_job_seconds": {
+    "description": "启用大视频时，解析、下载和合并总超时（秒）",
+    "type": "int",
+    "default": 210
+  },
+  "large_send_seconds": {
+    "description": "发送超过 20 MiB 的 QQ 视频等待确认超时（秒）",
+    "type": "int",
+    "default": 150
+  },
+  "max_images": {
+    "description": "单次图集最多发送的图片数量（最多 60 张）",
+    "type": "int",
+    "default": 60
+  }
+}

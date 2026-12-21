@@ -66,10 +66,10 @@ class Ticket:
 
 def tickets(plugin):
     now = time.monotonic()
-    rows = getattr(plugin, "_whale_jobs", None)
+    rows = getattr(plugin, "_media_jobs", None)
     if not isinstance(rows, dict):
         rows = {}
-        plugin._whale_jobs = rows
+        plugin._media_jobs = rows
     done = sorted((x.ended, n) for n, x in rows.items() if x.ended is not None)
     for stamp, n in done:
         if now - stamp > 300:

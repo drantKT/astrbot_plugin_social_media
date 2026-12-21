@@ -1,5 +1,5 @@
 import asyncio
-from . import whale_jobs
+from . import media_jobs
 import hashlib
 from uuid import uuid4
 from .x_diagnostics import describe, trace
@@ -198,7 +198,7 @@ async def preview_notice(bot, group, self_id, chain, url):
     content = [preview] if isinstance(preview, Image) else []
     label = "预览和链接" if content else "文字提示"
     content.append(Plain(f"媒体未确认送达，点这里查看原帖。\n{url}"))
-    notice = Nodes(nodes=[Node(uin=self_id, name="鲸鱼娘", content=content)])
+    notice = Nodes(nodes=[Node(uin=self_id, name="群聊媒体解析", content=content)])
     try:
         async with asyncio.timeout(15):
             payload = await notice.to_dict()
@@ -234,7 +234,7 @@ def compact_x_bundle(chain, url, self_id, clip=None):
                 content = []
                 groups.append(content)
             content.append(part)
-    return Nodes(nodes=[Node(uin=self_id, name="鲸鱼娘", content=row) for row in groups])
+    return Nodes(nodes=[Node(uin=self_id, name="群聊媒体解析", content=row) for row in groups])
 
 
 def conflicting_seq(rows, state, self_id):
@@ -304,7 +304,7 @@ async def recover_x_forward(event, exc, bundle, url, plugin, chain):
         if compact is not None:
             bundle = compact
         elif clip is not None:
-            bundle = Nodes(nodes=[Node(uin=self_id, name="鲸鱼娘", content=[part])
+            bundle = Nodes(nodes=[Node(uin=self_id, name="群聊媒体解析", content=[part])
                                   for part in (chain.chain[0], clip)])
         payload = await bundle.to_dict()
         # A delayed upload can succeed while preparing a different rendition.
@@ -476,7 +476,7 @@ class MediaJob:
     uploading: bool = False
     task: asyncio.Task | None = None
     outcome: str = "未确认完成"
-    ticket: whale_jobs.Ticket | None = None
+    ticket: media_jobs.Ticket | None = None
 
 
 def merge_motion(media, slides):
@@ -979,7 +979,7 @@ class SocialMediaPlugin(Star):
                 async with asyncio.timeout(self.send_timeout(chain)):
                     await event.send(MessageChain(list(chain.chain)))
                 return len(chain.chain)
-            identity = {"uin": str(event.get_self_id()), "name": "鲸鱼娘"}
+            identity = {"uin": str(event.get_self_id()), "name": "群聊媒体解析"}
             nodes = [Node(content=[p], **identity) for p in chain.chain[:chain.preview_count]]
             group = []
             for part in chain.chain[chain.preview_count:]:
@@ -1008,7 +1008,7 @@ class SocialMediaPlugin(Star):
             # Both are still independent image segments in one QQ forward entry.
             paired = len(chain.chain) == 2 and all(isinstance(part, Image) for part in chain.chain)
             groups = [chain.chain] if paired else [[part] for part in chain.chain]
-            nodes = [Node(content=group, uin=str(event.get_self_id()), name="鲸鱼娘")
+            nodes = [Node(content=group, uin=str(event.get_self_id()), name="群聊媒体解析")
                      for group in groups]
             bundle = Nodes(nodes=nodes)
             _diag("info", "X 开始发送完整卡片（节点数=%d，组件数=%d，单图同节点=%s）",
@@ -1029,7 +1029,7 @@ class SocialMediaPlugin(Star):
 
         first = chain.chain[0]
         caption = first if isinstance(first, Plain) else Plain("作品图集")
-        identity = {"uin": str(event.get_self_id()), "name": "鲸鱼娘"}
+        identity = {"uin": str(event.get_self_id()), "name": "群聊媒体解析"}
         nodes = [Node(content=[caption], **identity)]
         for start in range(0, len(pictures), GALLERY_IMAGES_PER_NODE):
             nodes.append(Node(content=pictures[start:start + GALLERY_IMAGES_PER_NODE], **identity))
@@ -1182,7 +1182,7 @@ class SocialMediaPlugin(Star):
             elif not has_reply and plain_mention and sender and recent_media_request(plain_text):
                 entry = self._recent_share_cache().pop((cache_group, sender), None)
                 if entry and time.monotonic() - entry[1] <= RECENT_SHARE_TTL:
-                    event.set_extra("whale_media_offer", (bot, group, sender, *entry))
+                    event.set_extra("social_media_offer", (bot, group, sender, *entry))
                 return
         if not (links or missing_quote):
             self._recent_share_cache().pop((cache_group, sender), None)
@@ -1200,7 +1200,7 @@ class SocialMediaPlugin(Star):
             await self.send_share(event, MessageChain([Plain("我正在处理其他分享，稍后再试一下。")]), url)
 
     def accept_offer(self, event):
-        bot, group, sender, url, timestamp = event.get_extra("whale_media_offer")
+        bot, group, sender, url, timestamp = event.get_extra("social_media_offer")
         if (event.get_platform_name() != "aiocqhttp" or not group or not sender
                 or (bot, group, sender) != (str(event.get_self_id()), str(event.get_group_id()), str(event.get_sender_id()))
                 or not 0 <= time.monotonic() - timestamp <= RECENT_SHARE_TTL):
@@ -1231,7 +1231,7 @@ class SocialMediaPlugin(Star):
             return "busy"
         job = MediaJob(sender, url, time.monotonic())
         self.jobs[key] = job
-        job.ticket = whale_jobs.begin(self, event, "媒体")
+        job.ticket = media_jobs.begin(self, event, "媒体")
         job.ticket.phase = "正在解析或下载"
         job.task = asyncio.create_task(self._run_share(event, job))
         job.ticket.worker = job.task

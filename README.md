@@ -1,12 +1,35 @@
-# 群聊媒体解析 · AstrBot
+# 群聊媒体解析
 
-在 QQ 群分享 B 站、抖音、小红书或 X 的公开链接，机器人会尝试发送视频、图集或帖子预览。支持部分小程序卡片。只需 AstrBot 和 aiocqhttp 适配器，无需安装鲸鱼娘。
+[![AstrBot](https://img.shields.io/badge/AstrBot-aiocqhttp-536DFE)](https://docs.astrbot.app/) [![Release](https://img.shields.io/github/v/release/drantKT/astrbot_plugin_social_media)](https://github.com/drantKT/astrbot_plugin_social_media/releases/latest) [![License](https://img.shields.io/badge/License-MIT-16866b)](LICENSE)
+
+**把实况图变成能直接播放的视频，把长图集和 X 帖子收进一条合并转发。**
+
+在 QQ 群里直接分享抖音、小红书、B 站或 X 的公开链接，插件会自动识别并尝试把内容发回群里。也支持部分 QQ 小程序卡片。
+
+[安装与试用](#安装与试用) · [数据流与使用边界](#数据流与使用边界) · [反馈问题](https://github.com/drantKT/astrbot_plugin_social_media/issues)
+
+## 群里会收到什么？
+
+| 分享内容 | 群内效果 |
+| --- | --- |
+| 实况图与静态照片混排 | 按原顺序合成一个视频，保留可获取的动态片段。有可用背景音乐时尝试配乐 |
+| 普通图集 | 少于 4 张直接发图。4 张起合并转发，每组最多 3 张，减少刷屏 |
+| X 帖子 | 将帖子预览和可获取的附带媒体放进同一条合并转发，方便对照阅读 |
+| 公开视频 | 尝试直接发送可播放的视频，必要时用 FFmpeg 合并音视频流 |
+
+例如，一组 **照片 → 实况 → 照片** 会按这个顺序播放，中间的画面能动起来。合成需要 FFmpeg 和 FFprobe，且原分享必须提供可读取的动态数据。视频合成失败时，插件会尝试改发动图。
+
+## 重试、查进度和取消
+
+- **刚才的分享没解析出来？** 引用原消息并 @机器人，无需重新复制链接。
+- **想知道视频还要多久？** 发送「@机器人 视频进度」查询任务状态。
+- **临时不想下载了？** 发送「@机器人 取消下载」。已进入上传阶段的消息无法撤回。
 
 ## 安装与试用
 
 1. 在 AstrBot 插件管理中从 Git 仓库安装 `https://github.com/drantKT/astrbot_plugin_social_media`。测试环境为 Windows、Python 3.12、AstrBot 4.30.2。
 2. 确认插件依赖安装成功。建议将 FFmpeg 和 FFprobe 加入 PATH，或在插件配置里将 ffmpeg_dir 指向两个程序所在目录。需要网页预览时请在运行 AstrBot 的机器上安装 Microsoft Edge。
-3. 重载插件，在测试群中发送自己有权分享的公开视频链接。若需重试，可引用原消息并 @机器人。任务进行时可尝试「@机器人 视频进度」或「@机器人 取消下载」。已经上传的消息无法通过取消下载撤回。
+3. 重载插件，在测试群中发送自己有权分享的公开视频链接。
 
 默认视频上限 20 MiB，图集最多 60 张，可在插件设置中调整。缺少转码工具会限制音视频合并。部分抖音实况图依赖额外的可选脚本 tools/douyin_motion.py，本仓库不包含该脚本。网页变动、登录限制和平台风控都可能导致解析失败。
 

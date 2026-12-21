@@ -976,7 +976,7 @@ def test_gallery_downloads_all_available_images_and_sends_one_forward(tmp_path, 
     assert call.args == ("send_group_forward_msg",)
     assert call.kwargs["group_id"] == "44"
     nodes = call.kwargs["messages"]
-    assert all(n["data"]["user_id"] == "42" and n["data"]["nickname"] == "鲸鱼娘" for n in nodes)
+    assert all(n["data"]["user_id"] == "42" and n["data"]["nickname"] == "群聊媒体解析" for n in nodes)
     assert nodes[0]["data"]["content"][0]["data"]["text"] == "测试相册\n作者 公开作者"
     images = [part for node in nodes for part in node["data"]["content"] if part["type"] == "image"]
     assert len(images) == 12 - fails_one
@@ -1784,15 +1784,15 @@ async def test_discovery_share_receipt_is_scoped_and_expires(tmp_path, fail):
 
 @pytest.mark.asyncio
 async def test_shared_job_cancellation_before_download(tmp_path):
-    from astrbot_plugin_social_media import whale_jobs
+    from astrbot_plugin_social_media import media_jobs
     plugin = bare_plugin(tmp_path)
     event = FakeEvent([Plain(BILI)])
     event.get_sender_id = lambda: "12"
     plugin.compose = AsyncMock()
     assert plugin.queue_share(event, ("42","44"), "12", BILI) == "queued"
-    jobs = whale_jobs.mine(plugin,event)
-    assert len(jobs) == 1 and BILI not in whale_jobs.summary(jobs)
-    assert "已取消" in await whale_jobs.cancel(event, jobs, jobs[0].number)
+    jobs = media_jobs.mine(plugin,event)
+    assert len(jobs) == 1 and BILI not in media_jobs.summary(jobs)
+    assert "已取消" in await media_jobs.cancel(event, jobs, jobs[0].number)
     assert not plugin.jobs
     assert jobs[0].ended is not None
     assert not event.sent

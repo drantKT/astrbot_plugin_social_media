@@ -27,3 +27,7 @@ python -m pytest -q astrbot_plugin_social_media/tests
 ```
 
 Edge 测试使用离线页面，转码测试需要 FFmpeg 和 FFprobe。测试不覆盖真实 QQ 投递或第三方平台的实时可用性。
+
+## 开源协议
+
+本插件采用 [MIT 许可证](LICENSE)。分发代码或其重要部分时，请保留版权声明和许可声明。

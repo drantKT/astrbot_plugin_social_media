@@ -657,7 +657,7 @@ class FixtureClient:
 def test_bilibili_short_link_direct_mp4_and_dash():
     client = FixtureClient(BILI, {
         "web-interface/view?": {"cid": 42, "title": "测试", "owner": {"name": "作者"}},
-        "qn=32&fnval=1": {"format": "mp4", "durl": [{"url": VIDEO_URL}]},
+        "qn=80&fnval=1": {"quality": 64, "format": "mp4720", "durl": [{"url": VIDEO_URL}]},
     })
 
     async def read(url, **kwargs):
@@ -791,6 +791,7 @@ def bare_plugin(path):
     plugin = object.__new__(SocialMediaPlugin)
     plugin.root = path
     plugin.jobs = {}
+    plugin._slots = asyncio.Semaphore(2)
     plugin.closing = False
     plugin.active_paths = set()
     plugin.large_send_seconds = 150
@@ -1110,6 +1111,8 @@ async def test_douyin_playback_first(tmp_path, saved, failed):
     validate_url(PLAY_ROUTE)
     plugin = bare_plugin(tmp_path)
     plugin.tools_dir = plugin.saved_downloads = tmp_path
+    # This routing fixture uses a synthetic MP4 header, not a playable stream.
+    plugin.executable = lambda name: None
     plugin.video_limit = 1000
     local = tmp_path / "douyin-123.mp4"
     if saved:
@@ -1845,3 +1848,201 @@ async def test_x_compact_keeps_caption_photos_and_video_in_order(tmp_path):
     assert content[0][0]["data"]["text"] == chain.caption
     chain.caption = "a"*800
     assert compact_x_bundle(chain, url, "42").nodes[0].content[0].text.endswith("…\n"+url)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["plain", "mention", "quote", "burst"])
+async def test_multiple_shares_in_order_after_failure(tmp_path, mode):
+    plugin = bare_plugin(tmp_path)
+    plugin.compose = AsyncMock(side_effect=[TooLarge(), MessageChain([Plain("ok")])])
+    links = Plain(f"{BILI} {DOUYIN} {BILI}")
+    parts = {"plain": [[links]], "mention": [[At(qq=42), links]],
+             "quote": [[Reply(id=1, chain=[links]), At(qq=42)]],
+             "burst": [[card(BILI)], [Plain(DOUYIN)], [card(BILI)]]}
+    events = []
+    for row in parts[mode]:
+        event = FakeEvent(row)
+        event.get_sender_id = lambda: "111111"
+        events.append(event)
+        await plugin.handle_share(event)
+    assert len(plugin.jobs) == 2
+    await asyncio.gather(*(job.task for job in plugin.jobs.values()))
+    assert [call.args[0] for call in plugin.compose.await_args_list] == [BILI, DOUYIN]
+    replies = [msg.chain[0].text for event in events for msg in event.sent]
+    assert len(replies) == 2 and replies[-1] == "ok"
+    assert not plugin.jobs
+
+@pytest.mark.asyncio
+async def test_cancel_waiting_share_does_not_cancel_another_member(tmp_path):
+    from astrbot_plugin_social_media import media_jobs
+    plugin = bare_plugin(tmp_path)
+    plugin.compose = AsyncMock(return_value=MessageChain([Plain("ok")]))
+    first, second = FakeEvent([Plain(BILI)]), FakeEvent([Plain(DOUYIN)])
+    first.get_sender_id = lambda: "111111"
+    second.get_sender_id = lambda: "222222"
+    await plugin.handle_share(first)
+    await plugin.handle_share(second)
+    assert plugin.share_status(second) == "排队中"
+    jobs = media_jobs.mine(plugin, second)
+    assert len(jobs) == 1
+    assert "已取消" in await media_jobs.cancel(second, jobs, jobs[0].number)
+    await asyncio.gather(*(job.task for job in plugin.jobs.values()), return_exceptions=True)
+    assert len(first.sent) == 1 and not second.sent
+    plugin.compose.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_bili_compression_only_after_all_sources_exceed_limit(tmp_path):
+    plugin = bare_plugin(tmp_path)
+    plugin.executable = lambda name: name
+    plugin.video_limit = 100
+    plugin._compress_bili = AsyncMock(return_value="compressed")
+    client = SimpleNamespace(download_budget=200, download=AsyncMock(side_effect=[TooLarge(), TooLarge(), 150]))
+    media = Media("", "", "https://www.bilibili.com/", (VideoSource(VIDEO_URL), VideoSource(VIDEO_URL, AUDIO_URL)))
+    assert await plugin.get_video(client, media, tmp_path) == "compressed"
+    assert [call.args[2] for call in client.download.await_args_list] == [100, 100, 200]
+    plugin._compress_bili.assert_awaited_once_with(tmp_path/"video.m4s", None, tmp_path/"video.mp4")
+
+
+def test_multiple_links_with_ascii_delimiters():
+    assert select_links([Plain(f"{BILI},{DOUYIN};{BILI}")]) == ([BILI, DOUYIN], False)
+
+
+def test_compact_dash_picks_lowest_bandwidth_valid_streams():
+    from astrbot_plugin_social_media.platforms import compact_dash_source
+    dash = {
+        "video": [{"codecs": "hev1", "bandwidth": 1, "baseUrl": "https://invalid.example/sample"},
+                  {"codecs": "hev1", "bandwidth": 3, "baseUrl": VIDEO_URL + "?big"},
+                  {"codecs": "hev1", "bandwidth": 2, "baseUrl": VIDEO_URL}],
+        "audio": [{"codecs": "mp4a", "bandwidth": 2, "baseUrl": AUDIO_URL + "?big"},
+                  {"codecs": "mp4a", "bandwidth": 1, "baseUrl": AUDIO_URL}],
+    }
+    assert compact_dash_source(dash) == VideoSource(VIDEO_URL, AUDIO_URL)
+    assert compact_dash_source({"video": dash["video"]}) is None
+
+@pytest.mark.parametrize("quality,expected", [
+    (64, ["mp4", "480", "360"]),
+    (32, ["mp4", "480", "360"]),
+    (16, ["480", "mp4", "360"]),
+])
+def test_bili_rank_actual_quality_before_bitrate(quality, expected):
+    from astrbot_plugin_social_media.platforms import dash_sources
+    dash = {"audio": [{"baseUrl": AUDIO_URL}], "video": [
+        {"id": 16, "codecs": "avc1", "bandwidth": 900, "baseUrl": VIDEO_URL + "?360"},
+        {"id": 32, "codecs": "avc1", "bandwidth": 600, "baseUrl": VIDEO_URL + "?480"},
+    ]}
+    sources = dash_sources(dash, VideoSource(VIDEO_URL + "?mp4"), quality)
+    assert [src.video.split("?")[1] for src in sources] == expected
+
+@pytest.mark.asyncio
+async def test_douyin_highest_resolution_then_bitrate_and_size_fallback(tmp_path):
+    from astrbot_plugin_social_media.platforms import video_sources
+    base = "https://v1.douyinvod.com/"
+    streams = video_sources({
+        "play_addr": {"url_list": [WATERMARK_ROUTE + "&ratio=720p"]},
+        "bitRate": [
+            {"gearName": "normal_1080p", "bitRate": 2000, "playAddr": {"urlList": [base+"mid"]}},
+            {"width": 720, "height": 1280, "bitRate": 9000, "playAddr": {"urlList": [base+"low"]}},
+            {"bitRate": 3000, "playAddr": {"width": 1080, "height": 1920, "urlList": [base+"high"]}},
+        ],
+    })
+    assert streams[:3] == [base+"high", base+"mid", base+"low"]
+    assert PLAY_ROUTE + "&ratio=720p" in streams
+    plugin = bare_plugin(tmp_path)
+    plugin.executable = lambda name: None
+    plugin.video_limit = 100
+    async def download(url, target, limit, *args):
+        assert limit == 100
+        if url.endswith("high"):
+            raise TooLarge()
+        return target.write_bytes(b"0000ftyp")
+    client = SimpleNamespace(download=AsyncMock(side_effect=download))
+    media = Media("", "", DOUYIN, tuple(VideoSource(u) for u in streams), douyin_video_id="123")
+    assert isinstance(await plugin.get_video(client, media, tmp_path), Video)
+    assert [call.args[0] for call in client.download.await_args_list] == streams[:2]
+
+
+@pytest.mark.asyncio
+async def test_douyin_gallery_original_first_then_fit_budget(tmp_path):
+    from astrbot_plugin_social_media.platforms import douyin
+    photo = {"url_list": [PHOTO_URL], "width": 360, "height": 640,
+             "originImage": {"width": 1440, "height": 2560, "urlList": [PHOTO_URL+"?orig"]},
+             "display_image": {"width": 720, "height": 1280, "url_list": [PHOTO_URL+"?hd"]}}
+    page = ("<script>window._ROUTER_DATA = " + json.dumps({"aweme_id": "1234567", "images": [photo]})).encode()
+    media = await douyin(None, DOUYIN, page)
+    assert media.images == (PHOTO_URL+"?orig",)
+    assert media.image_backups == ((PHOTO_URL+"?hd", PHOTO_URL),)
+    async def download(url, target, limit, *args):
+        assert limit == 100
+        if url.endswith("orig"):
+            raise TooLarge()
+        target.write_bytes(b"\xff\xd8\xffsample")
+    client = SimpleNamespace(download=AsyncMock(side_effect=download), download_budget=100)
+    candidates = (*media.images, *media.image_backups[0])
+    pic = await bare_plugin(tmp_path).get_gallery_picture(client, candidates, tmp_path/"image", DOUYIN)
+    assert isinstance(pic, Image)
+    assert [call.args[0] for call in client.download.await_args_list] == list(candidates[:2])
+
+
+def test_douyin_live_quality_before_default():
+    from astrbot_plugin_social_media.platforms import live_sources
+    photo = {"video": {"play_addr": {"url_list": [PLAY_ROUTE]}, "bit_rate": [
+        {"bit_rate": 200, "play_addr": {"url_list": [VIDEO_URL], "width": 1080, "height": 1920}}]}}
+    assert live_sources(photo) == (VIDEO_URL, PLAY_ROUTE)
+
+
+def test_douyin_share_ratio_keeps_original_and_identity():
+    from astrbot_plugin_social_media.platforms import video_sources
+    url = WATERMARK_ROUTE + "&ratio=720p&line=0"
+    video = {"width": 1080, "height": 1920, "play_addr": {"url_list": [url]}}
+    assert video_sources(video) == [PLAY_ROUTE + "&ratio=1080p&line=0", PLAY_ROUTE + "&ratio=720p&line=0", url]
+    assert video_sources(dict(video, width=720)) == [PLAY_ROUTE + "&ratio=720p&line=0", url]
+
+
+def test_douyin_photo_encoding_priority_without_rewriting_links():
+    from astrbot_plugin_social_media.platforms import photo_sources
+    links = [PHOTO_URL + "~tplv-dy-aweme-images:" + mode + ".webp?token=test"
+             for mode in ("q70", "origin", "q90")]
+    assert photo_sources({"urlList": links}) == [links[1], links[2], links[0]]
+
+@pytest.mark.parametrize("count,live,cap,expected", [
+    (1, 0, 60, 32), (3, 0, 60, 36), (3, 2, 60, 44),
+    (10, 0, 60, 120), (60, 0, 60, 200), (60, 0, 5, 60),
+])
+def test_douyin_dynamic_gallery_budget(count, live, cap, expected):
+    from astrbot_plugin_social_media.main import gallery_budget, MIB
+    media = Media("", "", DOUYIN, images=(PHOTO_URL,) * count, image_videos=((VIDEO_URL,),) * live)
+    assert gallery_budget(media, cap) == expected * MIB
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [1, 3, 12, 60])
+async def test_douyin_one_forward_even_above_old_budget(tmp_path, count):
+    from astrbot_plugin_social_media.main import MIB
+    plugin = bare_plugin(tmp_path)
+    plugin.max_images = 60
+    urls = tuple(f"{PHOTO_URL}?i={i}" for i in range(count))
+    client = SimpleNamespace(download_budget=200*MIB)
+    async def download(url, target, limit, kind, referer):
+        # Account for the full transfer without allocating a large test file.
+        size = (3 if count == 60 else 12)*MIB
+        assert size <= limit <= 12*MIB
+        client.download_budget -= size
+        target.write_bytes(b"\xff\xd8\xff" + bytes([urls.index(url)]))
+        return size
+    client.download = download
+    async with asyncio.timeout(80) as deadline:
+        chain = await plugin.compose_media(client, Media("相册", "", DOUYIN, images=urls), DOUYIN, tmp_path, deadline)
+    event = FakeEvent([Plain(DOUYIN)])
+    event.stop_event()
+    await plugin.send_share(event, chain, DOUYIN)
+    assert len(event.sent) == 1
+    bundle, = event.sent[0].chain
+    assert isinstance(bundle, Nodes)
+    assert [part for node in bundle.nodes for part in node.content if isinstance(part, Image)] == chain.chain[1:]
+    assert len(chain.chain) == count + 1
+
+def test_quoted_retry_route():
+    from astrbot_plugin_social_media.routing import media_route, Route
+    assert media_route("重试", quoted_only=True) == Route.AUTO
+    assert media_route("这是什么", quoted_only=True) == Route.CHAT

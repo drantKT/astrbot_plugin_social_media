@@ -68,7 +68,8 @@ def card_fields(node):
 
 
 def text_links(value):
-    for match in SHARE_URL.finditer(value[:MAX_STRING]):
+    value = re.sub(r"[,;](?=https?://)", " ", value[:MAX_STRING])
+    for match in SHARE_URL.finditer(value):
         url = match[0].rstrip(".,;!?)]}")
         if post_id := x_post_id(url):
             yield f"https://x.com/i/status/{post_id}"

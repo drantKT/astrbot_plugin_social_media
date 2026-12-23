@@ -33,6 +33,7 @@ class Media:
     xhs_page: str = field(default="", repr=False, compare=False)
     xhs_html: bytes = field(default=b"", repr=False, compare=False)
     xhs_text: tuple[str, str] | None = None
+    compression_source: VideoSource | None = None
 
 
 def url_values(item):
@@ -42,27 +43,117 @@ def url_values(item):
     return [url for url in values if isinstance(url, str) and url] if isinstance(values, list) else []
 
 
+def _number(value):
+    if not isinstance(value, (int, str)):
+        return 0
+    text = str(value)
+    return int(text) if text.isascii() and text.isdigit() and len(text) <= 12 else 0
+
+
+def _resolution(info):
+    w, h = _number(info.get("width")), _number(info.get("height"))
+    if w and h:
+        return min(w, h)
+    label = info.get("ratio") or info.get("gear_name") or info.get("gearName")
+    match = re.search(r"(?<!\d)(\d{3,4})p", str(label), re.I)
+    return int(match[1]) if match else 0
+
+
+def _quality_urls(groups, limit=None):
+    # Try one mirror per rendition before spending all retries on the same file.
+    primary, mirrors = [], []
+    for _, urls in sorted(groups, key=lambda pair: pair[0], reverse=True):
+        urls = list(dict.fromkeys(as_https(u) for u in urls if u))
+        if urls:
+            primary.append(urls[0])
+            mirrors.extend(urls[1:])
+    primary = list(dict.fromkeys(primary))
+    if limit and len(primary) > limit:
+        return primary[:limit - 1] + [primary[-1]]
+    return list(dict.fromkeys(primary + mirrors))[:limit]
+
+
+def photo_sources(photo):
+    # URLs in one list may be alternate encodings, not just CDN mirrors.
+    groups = {}
+    def add(obj, priority):
+        if not isinstance(obj, dict):
+            return
+        size = _resolution(obj) or (_resolution(photo) if priority == 3 else 0)
+        for url in url_values(obj):
+            if not url:
+                continue
+            path = url.split("?", 1)[0]
+            original = "~tplv-dy-aweme-images:origin" in path or "~noop." in path
+            quality = re.search(r"[:~]q(\d{1,3})(?:[.~:]|$)", path)
+            score = (size, 3 if original else priority, int(quality[1]) if quality else 0)
+            groups.setdefault(score, []).append(url)
+
+    add(photo, 1)
+    for priority, names in ((3, ("origin_image", "originImage", "original_image", "originalImage")),
+                            (2, ("download_image", "downloadImage")),
+                            (1, ("display_image", "displayImage"))):
+        for name in names:
+            add(photo.get(name), priority)
+    return _quality_urls(groups.items(), 6)
+
+
+def video_sources(video):
+    variants = video.get("bit_rate") or video.get("bitRate") or []
+    entries = [video]
+    if isinstance(variants, list):
+        entries.extend(v for v in variants if isinstance(v, dict))
+    groups = {}
+    for entry in entries:
+        rate = _number(entry.get("bit_rate") or entry.get("bitRate"))
+        for key in ("play_addr_h264", "playAddrH264", "play_addr", "playAddr"):
+            addr = entry.get(key)
+            urls = url_values(addr)
+            if not urls:
+                continue
+            for url in urls:
+                url = as_https(url)
+                ratio = re.search(r"[?&]ratio=(\d{3,4})p(?:&|$)", url)
+                resolution = int(ratio[1]) if ratio else (_resolution(addr) or _resolution(entry))
+                quality = (resolution, rate, _number(addr.get("data_size") or addr.get("dataSize")))
+                if is_douyin_play(url):
+                    preferred = urlsplit(url)._replace(path="/aweme/v1/play/").geturl()
+                    # The public share page often requests 720p for a 1080p work.
+                    # Change only that playback parameter, retaining the original as fallback.
+                    if ratio and _resolution(video) >= 1080 and int(ratio[1]) < 1080:
+                        hd = re.sub(r"([?&]ratio=)\d{3,4}p(?=&|$)", r"\g<1>1080p", preferred, count=1)
+                        groups.setdefault((1080, 0, 0, 2), []).append(hd)
+                    groups.setdefault(quality + (2,), []).append(preferred)
+                    groups.setdefault(quality + (0,), []).append(url)
+                else:
+                    groups.setdefault(quality + (1,), []).append(url)
+    return _quality_urls(groups.items(), 5)
+
+
 def live_sources(photo):
     """Collect playback alternatives without treating cover URLs as video."""
     found = []
-    def collect(value, depth=0):
+    def collect(value, depth=0, size=0, rate=0):
         if depth > 7:
             return
         if isinstance(value, str) and value.startswith(("https://", "//")):
-            found.append(as_https(value))
+            url = as_https(value)
+            found.append(((size, rate, is_douyin_play(url)), [url]))
         elif isinstance(value, list):
             for entry in value[:8]:
-                collect(entry, depth + 1)
+                collect(entry, depth + 1, size, rate)
         elif isinstance(value, dict):
-            collect(url_values(value), depth + 1)
+            size = _resolution(value) or size
+            rate = _number(value.get("bit_rate") or value.get("bitRate")) or rate
+            collect(url_values(value), depth + 1, size, rate)
             for name in ("play_addr", "playAddr", "play_url", "playUrl", "url", "video",
-                         "video_info", "videoInfo", "bit_rate", "bitRate", "play_addr_h264"):
+                         "video_info", "videoInfo", "bit_rate", "bitRate", "play_addr_h264", "playAddrH264"):
                 if name in value:
-                    collect(value[name], depth + 1)
+                    collect(value[name], depth + 1, size, rate)
     for name in ("video", "video_info", "videoInfo", "live_photo", "livePhoto", "live_url",
                  "liveUrl", "video_url", "videoUrl", "live_photo_video", "livePhotoVideo"):
         collect(photo.get(name))
-    return tuple(sorted(dict.fromkeys(found), key=lambda u: not is_douyin_play(u))[:4])
+    return tuple(_quality_urls(found)[:4])
 
 
 def as_https(url):
@@ -114,15 +205,30 @@ def stream_url(item):
     return ""
 
 
-def dash_sources(dash):
+def dash_sources(dash, direct=None, direct_quality=0):
     audio = next((url for item in dash.get("audio", []) if (url := stream_url(item))), "")
-    if not audio:
-        return []
-    videos = sorted(dash.get("video", []), key=lambda item: item.get("bandwidth", 0), reverse=True)
-    return [
-        VideoSource(url, audio) for item in videos
-        if item.get("codecs", "").startswith("avc1") and (url := stream_url(item))
-    ]
+    # The requested quality can differ from the actual MP4 returned by Bilibili.
+    # Prefer a muxed file at equal quality, then the higher bitrate AVC stream.
+    ranked = [(direct_quality, True, 0, direct)] if direct else []
+    if audio:
+        for item in dash.get("video", []):
+            if item.get("codecs", "").startswith("avc1") and (url := stream_url(item)):
+                ranked.append((int(item.get("id") or 0), False, int(item.get("bandwidth") or 0),
+                               VideoSource(url, audio)))
+    ranked.sort(key=lambda row: row[:3], reverse=True)
+    return [row[3] for row in ranked]
+
+
+def compact_dash_source(dash):
+    # HEVC is only an input to FFmpeg. QQ still receives H.264 with AAC.
+    def smallest(tracks, codecs):
+        candidates = sorted(tracks, key=lambda item: item.get("bandwidth") or float("inf"))
+        return next((url for item in candidates if item.get("codecs", "").startswith(codecs)
+                     and (url := stream_url(item))), "")
+
+    video = smallest(dash.get("video") or [], ("hev1", "hvc1"))
+    audio = smallest(dash.get("audio") or [], "mp4a")
+    return VideoSource(video, audio) if video and audio else None
 
 
 async def bilibili(client: PublicMedia, url: str) -> Media:
@@ -140,23 +246,28 @@ async def bilibili(client: PublicMedia, url: str) -> Media:
             raise MediaError("B站视频分P不存在")
         cid = int(pages[page_index]["cid"] if pages else info["cid"])
         quality_query = f"{query}&cid={cid}&platform=html5&high_quality=1"
-        videos = []
+        mp4 = None
+        quality = 0
+        dash = {}
         try:
-            direct = await bili_api(client, "x/player/playurl", f"{quality_query}&qn=32&fnval=1")
+            direct = await bili_api(client, "x/player/playurl", f"{quality_query}&qn=80&fnval=1")
             files = direct.get("durl") or []
             if len(files) == 1 and str(direct.get("format", "")).startswith("mp4") and files[0].get("url"):
-                videos.append(VideoSource(files[0]["url"]))
+                mp4 = VideoSource(files[0]["url"])
+                quality = int(direct.get("quality") or 0)
         except (MediaError, aiohttp.ClientError, TimeoutError):
             pass
         try:
             adaptive = await bili_api(client, "x/player/playurl", f"{query}&cid={cid}&qn=80&fnval=16&fourk=0")
-            videos.extend(dash_sources(adaptive.get("dash") or {}))
+            dash = adaptive.get("dash") or {}
         except (MediaError, aiohttp.ClientError, TimeoutError):
-            if not videos:
+            if not mp4:
                 raise
+        videos = dash_sources(dash, mp4, quality)
         if not videos:
             raise MediaError("B站没有返回可发送的视频流")
-        return Media(info.get("title", ""), (info.get("owner") or {}).get("name", ""), "https://www.bilibili.com/", tuple(videos[:5]))
+        return Media(info.get("title", ""), (info.get("owner") or {}).get("name", ""), "https://www.bilibili.com/", tuple(videos[:5]),
+                     compression_source=compact_dash_source(dash))
 
     dynamic = re.fullmatch(r"/(?:(?:opus|dynamic)/)?(\d+)/?", path)
     if dynamic and (path.startswith(("/opus/", "/dynamic/")) or parts.hostname == "t.bilibili.com"):
@@ -226,12 +337,12 @@ async def douyin(client: PublicMedia, url: str, page: bytes | None) -> Media:
     for photo in photos:
         if not isinstance(photo, dict):
             continue
-        candidates = url_values(photo) or url_values(photo.get("display_image") or photo.get("displayImage"))
+        candidates = photo_sources(photo)
         live_urls = live_sources(photo)
         if candidates or live_urls:
             first, *backups = dict.fromkeys(candidates) if candidates else ("",)
             images.append(first)
-            image_backups.append(tuple(backups[:2]))
+            image_backups.append(tuple(backups[:5]))
             image_videos.append(live_urls)
             motion_flags.append(any(photo.get(k) not in (None, False, "0", "false", "", {}, [])
                                     for k in ("live_photo", "livePhoto", "is_live_photo", "isLivePhoto")))
@@ -250,26 +361,11 @@ async def douyin(client: PublicMedia, url: str, page: bytes | None) -> Media:
             music=music_sources(tracks),
         )
     video = item.get("video") or {}
-    original = url_values(video.get("play_addr") or video.get("playAddr"))
-    renditions = sorted(
-        (entry for entry in (video.get("bit_rate") or []) if isinstance(entry, dict)),
-        key=lambda entry: entry.get("bit_rate") if isinstance(entry.get("bit_rate"), int) else 0,
-        reverse=True,
-    )
-    streams = [
-        url for rendition in renditions
-        for url in url_values(rendition.get("play_addr"))[:1]
-    ]
-    playback = next((url for url in original if is_douyin_play(url)), None)
-    if playback:
-        streams = [url for url in streams if is_douyin_play(url)]
-        # Keep the same video ID and query. The share rendition remains a fallback.
-        preferred = urlsplit(playback)._replace(path="/aweme/v1/play/").geturl()
-        original = [preferred, playback, *original]
-    if original or streams:
+    streams = video_sources(video)
+    if streams:
         return Media(
             title, author, referer,
-            tuple(VideoSource(url) for url in dict.fromkeys(original + streams)),
+            tuple(VideoSource(url) for url in streams),
             douyin_video_id=item_id,
         )
     raise MediaError("抖音没有返回可发送的视频或图集")

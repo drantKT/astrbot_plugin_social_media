@@ -34,12 +34,15 @@ _MEDIA_TALK = re.compile(
 )
 
 
+QUOTED_RETRY = re.compile(r"(?:请|帮我|麻烦)?(?:重试|再试一次|再试试|重新解析|重新下载)(?:一下|一次)?[吧。！!\s]*")
+
+
 def media_route(text: str, *, quoted_only: bool) -> Route:
     """AUTO permits the adapter to look for a link, never guarantees a download."""
     route = route_text(text)
     if route is not Route.AUTO:
         return route
-    if quoted_only and text.strip() and not _MEDIA_ACTION.search(text):
+    if quoted_only and text.strip() and not (_MEDIA_ACTION.search(text) or QUOTED_RETRY.fullmatch(text.strip())):
         return Route.CHAT
     return Route.AUTO
 

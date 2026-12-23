@@ -1,7 +1,7 @@
 name: astrbot_plugin_social_media
 display_name: 群聊媒体解析
 desc: 解析 QQ 群内的抖音、小红书、B站和 X 公开分享，支持实况图转视频、图集与 X 帖子合并转发、引用重试
-version: 0.8.7
+version: 0.9.0
 author: drantKT
 support_platforms:
   - aiocqhttp

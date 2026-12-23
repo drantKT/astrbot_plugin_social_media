@@ -23,7 +23,7 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.message_components import At, AtAll, Image, Json, Node, Nodes, Plain, Reply, Video
 from astrbot.api.star import Context, Star, StarTools
-from .routing import Route, media_route, recent_media_request
+from .routing import QUOTED_RETRY, Route, media_route, recent_media_request
 
 from .cards import MAX_STRING, inspect_card, text_links, x_lookup_link
 from .network import (
@@ -46,6 +46,9 @@ SHORT_JOB_SECONDS = 80
 SHORT_SEND_SECONDS = 35
 GALLERY_IMAGE_LIMIT = 60
 GALLERY_DOWNLOAD_BYTES = 32 * MIB
+DOUYIN_GALLERY_CAP = 200 * MIB
+PICTURE_LIMIT = 12 * MIB
+LIVE_LIMIT = 16 * MIB
 GALLERY_JOB_SECONDS = 180
 GALLERY_FORWARD_MIN = 4
 GALLERY_IMAGES_PER_NODE = 3
@@ -127,7 +130,8 @@ def select_links(messages):
         quoted.update(dict.fromkeys(links))
         missing_card |= missing
     text = "".join(part.text for part in messages if isinstance(part, Plain)).strip()
-    missing = any(not reply.chain for reply in replies) and (not text or bool(EMPTY_REFERENCE.fullmatch(text)))
+    missing = any(not reply.chain for reply in replies) and (
+        not text or bool(EMPTY_REFERENCE.fullmatch(text) or QUOTED_RETRY.fullmatch(text)))
     return list(quoted), missing or missing_card
 
 
@@ -477,6 +481,14 @@ class MediaJob:
     task: asyncio.Task | None = None
     outcome: str = "未确认完成"
     ticket: media_jobs.Ticket | None = None
+    group_lock: asyncio.Lock | None = None
+
+
+def gallery_budget(media, max_images):
+    count = min(max_images, len(media.images))
+    live = sum(bool(urls) for urls in media.image_videos[:count])
+    size = (count - live) * PICTURE_LIMIT + live * LIVE_LIMIT
+    return min(DOUYIN_GALLERY_CAP, max(GALLERY_DOWNLOAD_BYTES, size))
 
 
 def merge_motion(media, slides):
@@ -526,7 +538,8 @@ class SocialMediaPlugin(Star):
         self.large_send_seconds = max(SHORT_SEND_SECONDS, min(175, config.get("large_send_seconds", 150)))
         self.max_images = min(GALLERY_IMAGE_LIMIT, max(1, config.get("max_images", GALLERY_IMAGE_LIMIT)))
         self.root = StarTools.get_data_dir(PLUGIN_NAME) / "uploads"
-        self.jobs: dict[tuple[str, str], MediaJob] = {}
+        self.jobs: dict[tuple[tuple[str, str], str], MediaJob] = {}
+        self._slots = asyncio.Semaphore(2)
         self.closing = False
         self.active_paths = set()
         self.recent_shares = {}
@@ -621,6 +634,7 @@ class SocialMediaPlugin(Star):
         video_part = work / "video.m4s"
         audio_part = work / "audio.m4s"
         last_error = MediaError("平台没有返回兼容的群视频")
+        oversized = []
         for index, source in enumerate(media.videos[:5], 1):
             started = time.monotonic()
             try:
@@ -643,15 +657,23 @@ class SocialMediaPlugin(Star):
                         raise MediaError("平台没有返回兼容的 MP4")
                 if output.stat().st_size > self.video_limit:
                     raise TooLarge()
-                if ffprobe and "bilibili" in media.referer:
-                    audio = await run_tool(
-                        ffprobe, "-v", "error", "-protocol_whitelist", "file", "-select_streams", "a",
-                        "-show_entries", "stream=index", "-of", "csv=p=0", str(output),
-                    )
-                    if not audio.strip():
+                if ffprobe and ("bilibili" in media.referer or media.douyin_video_id):
+                    streams = json.loads(await run_tool(
+                        ffprobe, "-v", "error", "-protocol_whitelist", "file",
+                        "-show_entries", "stream=codec_type,width,height,bit_rate", "-of", "json", str(output),
+                    )).get("streams", [])
+                    if not media.douyin_video_id and not any(track.get("codec_type") == "audio" for track in streams):
                         raise MediaError("该视频流没有音轨")
+                    video = next((track for track in streams if track.get("codec_type") == "video"), None)
+                    if not video:
+                        raise MediaError("该视频流没有画面")
+                    _diag("info", "%s视频选源（源=%d，%sx%s，码率=%sbps，大小=%.1fMiB）", "抖音" if media.douyin_video_id else "B站",
+                          index, video.get("width"), video.get("height"), video.get("bit_rate"),
+                          output.stat().st_size / MIB)
                 return Video.fromFileSystem(output)
             except (MediaError, aiohttp.ClientError, TimeoutError) as exc:
+                if isinstance(exc, TooLarge):
+                    oversized.append(source)
                 reason = str(exc) if isinstance(exc, MediaError) else network_reason(exc)
                 _diag("info", "视频下载失败（源=%d，%s，HTTP=%s，耗时=%.2fs，原因=%s）",
                       index, type(exc).__name__, getattr(exc, "status", "-"),
@@ -662,7 +684,50 @@ class SocialMediaPlugin(Star):
                     last_error = RefreshVideo(reason)
                 else:
                     last_error = exc if isinstance(exc, MediaError) else MediaError(reason)
+        if oversized and ffmpeg and ffprobe and media.referer == "https://www.bilibili.com/":
+            # Retry within the original aggregate download budget.
+            candidates = [src for src in oversized if not src.audio] + [
+                src for src in reversed(oversized) if src.audio]
+            if media.compression_source:
+                candidates.insert(0, media.compression_source)
+            for src in candidates:
+                if client.download_budget <= 0:
+                    break
+                try:
+                    await client.download(src.video, video_part, client.download_budget, "video", media.referer)
+                    if src.audio:
+                        await client.download(src.audio, audio_part, client.download_budget, "audio", media.referer)
+                except (MediaError, aiohttp.ClientError, TimeoutError):
+                    continue
+                return await self._compress_bili(video_part, audio_part if src.audio else None, output)
+            raise TooLarge()
         raise last_error
+
+    async def _compress_bili(self, video, audio, output):
+        _, duration = await self.probe(video, "v:0")
+        # Reserve space for AAC, the MP4 container and rate-control variance.
+        bitrate = int(self.video_limit * 8 * 0.92 / duration / 1000) - 64
+        if bitrate < 180:
+            raise TooLarge()
+        inputs = ["-protocol_whitelist", "file", "-i", str(video)]
+        if audio:
+            inputs.extend(["-protocol_whitelist", "file", "-i", str(audio)])
+        _diag("info", "B站视频超限，开始压缩（时长=%.1fs，视频码率=%dk）", duration, bitrate)
+        await run_tool(
+            self.executable("ffmpeg"), "-v", "error", "-nostdin", "-y", *inputs,
+            "-map", "0:v:0", "-map", "1:a:0" if audio else "0:a:0",
+            "-vf", "scale=w='min(iw,640)':h='min(ih,640)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+            "-c:v", "libx264", "-threads", "4", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+            "-b:v", f"{bitrate}k", "-maxrate", f"{bitrate}k", "-bufsize", f"{2 * bitrate}k",
+            "-c:a", "aac", "-b:a", "64k", "-ac", "2", "-movflags", "+faststart", str(output),
+        )
+        if output.stat().st_size > self.video_limit:
+            raise TooLarge()
+        await self.probe(output, "a:0")
+        _, actual = await self.probe(output, "v:0")
+        if abs(actual - duration) > 2:
+            raise MediaError("压缩后视频时长不完整")
+        return Video.fromFileSystem(output)
 
     async def compose(self, original_url, work):
         budget = max(GALLERY_DOWNLOAD_BYTES, 2 * self.video_limit)
@@ -674,9 +739,12 @@ class SocialMediaPlugin(Star):
                 url = original_url
                 if url.startswith("http://"):
                     url = "https://" + url.removeprefix("http://")
-                async with douyin_guest_client(self.resolver, budget, self.large_download_seconds) as client:
+                guest_budget = max(budget, DOUYIN_GALLERY_CAP)
+                async with douyin_guest_client(self.resolver, guest_budget, self.large_download_seconds) as client:
                     client.diagnostic = _diag
                     media = await resolve_media(client, url)
+                    if not media.images:
+                        client.download_budget = min(client.download_budget, budget)
                     if media.note_id and not all(media.image_videos):
                         deadline.reschedule(deadline.when() + 100)
                         media = await rendered_motion(media)
@@ -700,14 +768,17 @@ class SocialMediaPlugin(Star):
         if media.videos:
             if self.video_limit > SMALL_MEDIA_BYTES:
                 deadline.reschedule(deadline.when() + self.large_job_seconds - SHORT_JOB_SECONDS)
+            if media.compression_source and self.video_limit > SMALL_MEDIA_BYTES:
+                deadline.reschedule(deadline.when() + 120)
             video = self.saved_douyin_video(media)
             if video is not None:
                 # A manually saved copy may contain the share watermark and outro.
-                first = media.videos[0].video
-                if is_douyin_play(first) and urlsplit(first).path == "/aweme/v1/play/":
+                playback = tuple(src for src in media.videos if is_douyin_video_cdn(src.video)
+                                 or (is_douyin_play(src.video) and urlsplit(src.video).path == "/aweme/v1/play/"))
+                if playback:
                     try:
                         async with asyncio.timeout(25):
-                            video = await self.get_video(client, replace(media, videos=media.videos[:1]), work)
+                            video = await self.get_video(client, replace(media, videos=playback), work)
                     except (MediaError, TimeoutError):
                         _diag("info", "抖音播放版不可用，使用已保存的同作品文件")
             if video is None:
@@ -727,7 +798,10 @@ class SocialMediaPlugin(Star):
             _diag("info", "群聊图集开始下载（图片数=%s，实况流数=%s）", len(media.images), sum(1 for v in media.image_videos if v))
             if len(media.images) >= GALLERY_FORWARD_MIN:
                 deadline.reschedule(deadline.when() + GALLERY_JOB_SECONDS - SHORT_JOB_SECONDS)
-            client.download_budget = min(client.download_budget, GALLERY_DOWNLOAD_BYTES)
+            limit = (gallery_budget(media, self.max_images)
+                     if share_platform(original_url) == "douyin" else GALLERY_DOWNLOAD_BYTES)
+            client.download_budget = min(client.download_budget, limit)
+            _diag("info", "图集可用下载额度=%.1fMiB", client.download_budget / MIB)
             if not segments:
                 segments.append(Plain("作品图集"))
             missed_live = False
@@ -899,7 +973,7 @@ class SocialMediaPlugin(Star):
                 if embedded:
                     mp4_path.write_bytes(embedded)
                 else:
-                    await client.download(video_url, mp4_path, min(16 * MIB, client.download_budget), "video", referer)
+                    await client.download(video_url, mp4_path, min(LIVE_LIMIT, client.download_budget), "video", referer)
                 with mp4_path.open("rb") as stream:
                     if stream.read(8)[4:] != b"ftyp":
                         raise MediaError("实况视频流格式不兼容")
@@ -931,7 +1005,7 @@ class SocialMediaPlugin(Star):
             if client.download_budget <= 0:
                 break
             try:
-                await client.download(url, target, min(12 * MIB, client.download_budget), "image", referer)
+                await client.download(url, target, min(PICTURE_LIMIT, client.download_budget), "image", referer)
                 ext = image_extension(target)
                 picture = target.with_suffix(ext)
                 target.rename(picture)
@@ -1022,7 +1096,8 @@ class SocialMediaPlugin(Star):
                         raise
             return 1
         pictures = [part for part in chain.chain if isinstance(part, Image)]
-        if len(pictures) < GALLERY_FORWARD_MIN:
+        forward_min = 1 if share_platform(original_url) == "douyin" else GALLERY_FORWARD_MIN
+        if len(pictures) < forward_min:
             async with asyncio.timeout(self.send_timeout(chain)):
                 await event.send(chain)
             return len(chain.chain)
@@ -1117,34 +1192,20 @@ class SocialMediaPlugin(Star):
         if missing_card and not direct_links and (route is Route.AUTO or not mentioned):
             platforms = set().union(*(inspect_card(p.data).platforms for p in messages if isinstance(p, Json)))
             direct_links = [link for link in await refetch_share(event) if share_platform(link) in platforms]
-            if len(direct_links) != 1:
+            if not direct_links:
                 event.stop_event()
-                _diag("info", "群聊卡片回查后仍无唯一链接")
                 await event.send(MessageChain([Plain("这张卡片里没读到明确的笔记或视频链接，复制原链接发我吧。")]))
                 return
         if not mentioned:
-            if len(direct_links) != 1:
-                _diag("info", "群聊自动解析跳过多个链接（数量=%s）", len(direct_links))
-                return
-            url = direct_links[0]
             event.stop_event()
-            recent = getattr(self, "_auto_sent", {})
-            if time.monotonic() - recent.get((key, url), float("-inf")) < 60:
-                return
-            if key in self.jobs and self.jobs[key].url == url:
-                return
-            status = self.queue_share(event, key, sender, url)
-            _diag("info", "群聊媒体自动解析（%s）", status)
-            if status == "busy":
-                self._remember_recent_share(cache_group, sender, url)
-                await self.send_share(event, MessageChain([Plain("正在处理其他分享，稍后可以引用这条消息艾特我重试。")]), url)
+            await self._enqueue_links(event, key, sender, direct_links, automatic=True)
             return
         if route in (Route.STATUS, Route.CANCEL):
-            job = self.jobs.get(key)
-            if sender and job and job.sender == sender and not job.task.done():
+            job = self._sender_job(key, sender)
+            if sender and job:
                 event.stop_event()
                 if route is Route.STATUS:
-                    phase = "正在发送给 QQ" if job.uploading else "正在解析或下载"
+                    phase = job.ticket.phase
                     answer = f"{phase}，已用 {int(time.monotonic() - job.started)} 秒。"
                 elif job.ticket:
                     answer = await job.ticket.stop(event)
@@ -1189,15 +1250,27 @@ class SocialMediaPlugin(Star):
             return
         self._recent_share_cache().pop((cache_group, sender), None)
         event.stop_event()
-        if len(links) != 1:
-            _diag("info", "群聊媒体分享未进入解析（链接数=%s，引用缺失=%s）", len(links), missing_quote)
-            text = "我没能从这条分享里读出链接，把平台原链接发给我吧。" if not links else "这条消息有多个分享，一次发一个就行。"
-            await event.send(MessageChain([Plain(text)]))
+        if not links:
+            await event.send(MessageChain([Plain("我没能从这条分享里读出链接，把平台原链接发给我吧。")]))
             return
-        url = links[0]
-        _diag("info", "群聊媒体开始解析（引用=%s）", any(isinstance(part, Reply) for part in messages))
-        if self.queue_share(event, key, sender, url) == "busy":
-            await self.send_share(event, MessageChain([Plain("我正在处理其他分享，稍后再试一下。")]), url)
+        await self._enqueue_links(event, key, sender, links, automatic=False)
+
+    async def _enqueue_links(self, event, key, sender, links, *, automatic):
+        recent = getattr(self, "_auto_sent", {})
+        for index, url in enumerate(links):
+            if automatic and time.monotonic() - recent.get((key, url), float("-inf")) < 60:
+                continue
+            status = self.queue_share(event, key, sender, url)
+            _diag("info", "群聊媒体解析（%s）", status)
+            if status == "busy":
+                self._remember_recent_share(":".join(key), sender, url)
+                text = f"媒体队列已满，从第 {index + 1} 条起请稍后重发。"
+                await self.send_share(event, MessageChain([Plain(text)]), url)
+                break
+
+    def _sender_job(self, key, sender):
+        return next((job for (group, _), job in self.jobs.items()
+                     if group == key and job.sender == sender and not job.task.done()), None)
 
     def accept_offer(self, event):
         bot, group, sender, url, timestamp = event.get_extra("social_media_offer")
@@ -1211,29 +1284,34 @@ class SocialMediaPlugin(Star):
         """Expose only this sender's phase, never a link or another member's activity."""
         key = (str(event.get_self_id()), str(event.get_group_id()))
         sender = str(event.get_sender_id())
-        job = self.jobs.get(key)
-        if job and job.sender == sender:
-            if job.task and job.task.done():
-                if job.task.cancelled():
-                    return "上传中断，发送未确认" if job.uploading else "已取消"
-                return job.outcome
-            return "正在请求发送" if job.uploading else "正在解析或下载"
+        job = self._sender_job(key, sender)
+        if job:
+            return "正在请求发送" if job.uploading else job.ticket.phase
         previous = getattr(self, "_share_outcomes", {}).get((key, sender))
         if previous and time.monotonic() - previous[0] <= 300:
             return previous[1]
         return None
 
     def queue_share(self, event, key, sender, url):
-        previous = self.jobs.get(key)
-        if previous and previous.url == url and previous.sender == sender:
+        job_key = (key, url)
+        if job_key in self.jobs:
             return "duplicate"
-        if self.closing or previous or len(self.jobs) >= 2:
+        group_jobs = [job for (group, _), job in self.jobs.items() if group == key]
+        if self.closing or len(group_jobs) >= 10 or len(self.jobs) >= 32:
             return "busy"
         job = MediaJob(sender, url, time.monotonic())
-        self.jobs[key] = job
+        job.group_lock = group_jobs[0].group_lock if group_jobs else asyncio.Lock()
         job.ticket = media_jobs.begin(self, event, "媒体")
-        job.ticket.phase = "正在解析或下载"
-        job.task = asyncio.create_task(self._run_share(event, job))
+        job.ticket.phase = "排队中" if group_jobs or self._slots.locked() else "正在解析或下载"
+        self.jobs[job_key] = job
+
+        async def process():
+            async with job.group_lock, self._slots:
+                job.started = time.monotonic()
+                job.ticket.phase = "正在解析或下载"
+                await self._run_share(event, job)
+
+        job.task = asyncio.create_task(process())
         job.ticket.worker = job.task
 
         def finished(task):
@@ -1242,8 +1320,8 @@ class SocialMediaPlugin(Star):
             elif task.exception():
                 job.outcome = "发送未确认" if job.uploading else "处理失败"
             job.ticket.finish(job.outcome)
-            if self.jobs.get(key) is job:
-                self.jobs.pop(key)
+            if self.jobs.get(job_key) is job:
+                self.jobs.pop(job_key)
                 now = time.monotonic()
                 outcomes = {k: v for k, v in getattr(self, "_share_outcomes", {}).items()
                             if now - v[0] <= 300 and k != (key, sender)}
